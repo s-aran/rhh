@@ -1,25 +1,9 @@
-use std::io::{self, Read};
+use std::io;
 use std::process::ExitCode;
 
 use super::utils::Mode;
-use crate::hashes::{hash::Hash, md5::Md5Hash, sha1::Sha1Hash, sha256::Sha256Hash};
+use crate::hashes::hash::calc_hashes;
 use crate::print_some;
-
-macro_rules! calc_hash {
-    ($calculator:ty, $input:tt) => {
-        Some(<$calculator>::calc($input))
-    };
-}
-
-macro_rules! calc_hash_if {
-    ($flag:tt, $calculator:ty, $input:tt) => {
-        if $flag {
-            calc_hash!($calculator, $input)
-        } else {
-            None
-        }
-    };
-}
 
 pub struct CalculateStdinHashMode {
     pub md5: bool,
@@ -29,17 +13,21 @@ pub struct CalculateStdinHashMode {
 
 impl Mode for CalculateStdinHashMode {
     fn run(&self) -> ExitCode {
-        let mut buffer = String::new();
+        // calculate all hashes if nothing is specified
+        let all = !self.md5 && !self.sha1 && !self.sha256;
         let mut lock = io::stdin().lock();
-        match lock.read_to_string(&mut buffer) {
-            Ok(_) => {}
+        let (md5, sha1, sha256) = match calc_hashes(
+            &mut lock,
+            all || self.md5,
+            all || self.sha1,
+            all || self.sha256,
+        ) {
+            Ok(hashes) => hashes,
             Err(e) => {
                 eprintln!("{}", e);
                 return 255.into();
             }
         };
-
-        let (md5, sha1, sha256) = Self::calc_hash(&mut buffer, self.md5, self.sha1, self.sha256);
 
         print_some!(md5);
         print_some!(sha1);
@@ -47,28 +35,5 @@ impl Mode for CalculateStdinHashMode {
         println!("-");
 
         0.into()
-    }
-}
-
-impl CalculateStdinHashMode {
-    fn calc_hash(
-        input: &String,
-        md5: bool,
-        sha1: bool,
-        sha256: bool,
-    ) -> (Option<String>, Option<String>, Option<String>) {
-        if !md5 && !sha1 && !sha256 {
-            return (
-                calc_hash!(Md5Hash, input),
-                calc_hash!(Sha1Hash, input),
-                calc_hash!(Sha256Hash, input),
-            );
-        }
-
-        (
-            calc_hash_if!(md5, Md5Hash, input),
-            calc_hash_if!(sha1, Sha1Hash, input),
-            calc_hash_if!(sha256, Sha256Hash, input),
-        )
     }
 }

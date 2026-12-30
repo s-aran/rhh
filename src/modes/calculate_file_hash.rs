@@ -1,30 +1,13 @@
 use std::{
+    fs::File,
+    io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
-use crate::{
-    hashes::{hash::Hash, md5::Md5Hash, sha1::Sha1Hash, sha256::Sha256Hash},
-    print_some,
-};
+use crate::{hashes::hash::calc_hashes, print_some};
 
 use super::utils::Mode;
-
-macro_rules! calc_hash {
-    ($calculator:ty, $path:tt) => {
-        Some(<$calculator>::calc_from_path($path))
-    };
-}
-
-macro_rules! calc_hash_if {
-    ($flag:tt, $calculator:ty, $path:tt) => {
-        if $flag {
-            calc_hash!($calculator, $path)
-        } else {
-            None
-        }
-    };
-}
 
 pub struct CalculateFileHashMode {
     pub md5: bool,
@@ -42,11 +25,13 @@ impl Mode for CalculateFileHashMode {
                 return 1.into();
             }
 
-            let file_hash = (
-                file,
-                Self::calc_hash(file, self.md5, self.sha1, self.sha256),
-            );
-            hashes.push(file_hash);
+            match Self::calc_hash(file, self.md5, self.sha1, self.sha256) {
+                Ok(hash) => hashes.push((file, hash)),
+                Err(e) => {
+                    eprintln!("{}: {}", file.to_string_lossy(), e);
+                    return 1.into();
+                }
+            }
         }
 
         for (file, hash) in hashes.iter() {
@@ -68,19 +53,11 @@ impl CalculateFileHashMode {
         md5: bool,
         sha1: bool,
         sha256: bool,
-    ) -> (Option<String>, Option<String>, Option<String>) {
-        if !md5 && !sha1 && !sha256 {
-            return (
-                calc_hash!(Md5Hash, file),
-                calc_hash!(Sha1Hash, file),
-                calc_hash!(Sha256Hash, file),
-            );
-        }
+    ) -> io::Result<(Option<String>, Option<String>, Option<String>)> {
+        // calculate all hashes if nothing is specified
+        let all = !md5 && !sha1 && !sha256;
+        let mut file = File::open(file)?;
 
-        (
-            calc_hash_if!(md5, Md5Hash, file),
-            calc_hash_if!(sha1, Sha1Hash, file),
-            calc_hash_if!(sha256, Sha256Hash, file),
-        )
+        calc_hashes(&mut file, all || md5, all || sha1, all || sha256)
     }
 }

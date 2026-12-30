@@ -32,8 +32,10 @@ impl Mode for CreateDatabaseMode {
         });
 
         let mut connection = Connection::open(&db_path).unwrap();
-        create_database(&mut connection, &file_list);
-
-        0.into()
+        if create_database(&mut connection, &file_list) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 }

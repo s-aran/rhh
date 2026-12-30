@@ -1,8 +1,7 @@
-use crate::hashes;
-use crate::hashes::hash::Hash;
+use crate::hashes::hash::calc_hashes;
 use crate::models::model::Model;
 use std::fs::File;
-use std::io::Read;
+use std::io;
 use std::path::PathBuf;
 
 use rusqlite::{Connection, Error, ErrorCode};
@@ -11,9 +10,6 @@ use crate::models::file_table::FileTable;
 use crate::models::md5_hash_table::Md5HashTable;
 use crate::models::sha1_hash_table::Sha1HashTable;
 use crate::models::sha256_hash_table::Sha256HashTable;
-use hashes::md5::Md5Hash;
-use hashes::sha1::Sha1Hash;
-use hashes::sha256::Sha256Hash;
 use rayon::prelude::*;
 
 pub static HASH_TABLE_FILENAME: &str = "hash_table.db";
@@ -70,24 +66,17 @@ pub fn create_tables(conn: &mut Connection) {
     }
 }
 
-fn process(path: &PathBuf) -> (String, String, String) {
-    let mut file = match File::open(&path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", e);
-            return ("".to_owned(), "".to_owned(), "".to_owned());
-        }
-    };
+fn process(path: &PathBuf) -> io::Result<(String, String, String)> {
+    let mut file = File::open(path)?;
 
     println!("{}", path.display());
-    let mut buffer = vec![];
-    file.read_to_end(&mut buffer).expect("Failed to read file");
+    let (md5, sha1, sha256) = calc_hashes(&mut file, true, true, true)?;
 
-    let md5 = Md5Hash::calc_bytes(&buffer);
-    let sha1 = Sha1Hash::calc_bytes(&buffer);
-    let sha256 = Sha256Hash::calc_bytes(&buffer);
-
-    (md5, sha1, sha256)
+    Ok((
+        md5.unwrap_or_default(),
+        sha1.unwrap_or_default(),
+        sha256.unwrap_or_default(),
+    ))
 }
 
 pub fn insert_tables(conn: &Connection, path: &PathBuf, md5: String, sha1: String, sha256: String) {
@@ -121,14 +110,20 @@ pub fn insert_tables(conn: &Connection, path: &PathBuf, md5: String, sha1: Strin
     .insert(conn);
 }
 
-pub fn create_database(conn: &mut Connection, file_list: &Vec<PathBuf>) {
+/// Store the hashes of the files. Files that cannot be read are reported and not stored.
+/// Returns false if any file could not be read or the hashes could not be stored.
+pub fn create_database(conn: &mut Connection, file_list: &Vec<PathBuf>) -> bool {
     let hashes: Vec<(&PathBuf, String, String, String)> = file_list
         .par_iter()
-        .map(|f| {
-            let (md5, sha1, sha256) = process(&f);
-            return (f, md5, sha1, sha256);
+        .filter_map(|f| match process(f) {
+            Ok((md5, sha1, sha256)) => Some((f, md5, sha1, sha256)),
+            Err(e) => {
+                eprintln!("{}: {}", f.display(), e);
+                None
+            }
         })
         .collect();
+    let all_succeeded = hashes.len() == file_list.len();
 
     create_tables(conn);
 
@@ -145,10 +140,10 @@ pub fn create_database(conn: &mut Connection, file_list: &Vec<PathBuf>) {
     });
 
     match tx.commit() {
-        Ok(()) => {}
+        Ok(()) => all_succeeded,
         Err(e) => {
             eprintln!("transaction commit failed. {:?}", e);
-            return;
+            false
         }
     }
 }
