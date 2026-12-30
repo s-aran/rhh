@@ -1,47 +1,42 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-use rusqlite::{Connection, Result};
+use rusqlite::{Connection, OpenFlags, Result};
 
-use crate::hashes::HashAlgorithm;
+use crate::hashes::HashValue;
 
 pub const HASH_TABLE_FILENAME: &str = "hash_table.db";
 
-const CREATE_TABLES_SQL: &str = "
-    CREATE TABLE IF NOT EXISTS files (
+/// Increment this when the table structure is changed.
+/// Databases without a version (0) were created before the version was introduced.
+const SCHEMA_VERSION: i64 = 2;
+
+const CREATE_TABLE_SQL: &str = "
+    CREATE TABLE files (
         id INTEGER PRIMARY KEY,
         full_path TEXT NOT NULL UNIQUE,
-        file_name TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS md5_hash_table (
-        id INTEGER PRIMARY KEY,
-        file_id INTEGER NOT NULL UNIQUE,
-        hash BLOB NOT NULL,
-        FOREIGN KEY (file_id) REFERENCES files (id)
-    );
-    CREATE TABLE IF NOT EXISTS sha1_hash_table (
-        id INTEGER PRIMARY KEY,
-        file_id INTEGER NOT NULL UNIQUE,
-        hash BLOB NOT NULL,
-        FOREIGN KEY (file_id) REFERENCES files (id)
-    );
-    CREATE TABLE IF NOT EXISTS sha256_hash_table (
-        id INTEGER PRIMARY KEY,
-        file_id INTEGER NOT NULL UNIQUE,
-        hash BLOB NOT NULL,
-        FOREIGN KEY (file_id) REFERENCES files (id)
-    );
+        md5 BLOB NOT NULL,
+        sha1 BLOB NOT NULL,
+        sha256 BLOB NOT NULL
+    )
 ";
 
 const UPSERT_FILE_SQL: &str = "
-    INSERT INTO files (full_path, file_name) VALUES (?1, ?2)
-    ON CONFLICT DO UPDATE SET file_name = excluded.file_name
-    RETURNING id
+    INSERT INTO files (full_path, md5, sha1, sha256) VALUES (?1, ?2, ?3, ?4)
+    ON CONFLICT (full_path) DO UPDATE SET
+        md5 = excluded.md5,
+        sha1 = excluded.sha1,
+        sha256 = excluded.sha256
 ";
 
-/// The hashes of a file, in the order of `HashAlgorithm::ALL`.
 pub struct FileHashes {
-    pub path: PathBuf,
-    pub hashes: Vec<String>,
+    /// Absolute path, so that the file can be identified even if the database is moved.
+    pub full_path: PathBuf,
+    pub md5: HashValue,
+    pub sha1: HashValue,
+    pub sha256: HashValue,
 }
 
 pub struct HashDatabase {
@@ -49,20 +44,46 @@ pub struct HashDatabase {
 }
 
 impl HashDatabase {
-    /// Open the database. It is created if it does not exist.
-    pub fn open(path: &Path) -> Result<Self> {
-        Self::new(Connection::open(path)?)
+    /// Create an empty database. The existing one is removed.
+    pub fn create(path: &Path) -> Result<Self, String> {
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+        Connection::open(path)
+            .and_then(Self::initialize)
+            .map_err(|e| e.to_string())
     }
 
-    fn new(mut connection: Connection) -> Result<Self> {
-        connection.pragma_update(None, "foreign_keys", true)?;
-
-        // without a transaction, every CREATE TABLE is synced to the disk separately
-        let tx = connection.transaction()?;
-        tx.execute_batch(CREATE_TABLES_SQL)?;
-        tx.commit()?;
-
+    /// Open the existing database.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Err("the database does not exist. Create it with --init-db".to_owned());
+        }
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| e.to_string())?;
+        Self::check_version(&connection)?;
         Ok(Self { connection })
+    }
+
+    fn initialize(mut connection: Connection) -> Result<Self> {
+        let tx = connection.transaction()?;
+        tx.execute(CREATE_TABLE_SQL, [])?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(Self { connection })
+    }
+
+    fn check_version(connection: &Connection) -> Result<(), String> {
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if version != SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported database format (version {version}, expected {SCHEMA_VERSION}). \
+                 Recreate it with --init-db"
+            ));
+        }
+        Ok(())
     }
 
     /// Store the hashes. The hashes of files that are already stored are replaced.
@@ -70,110 +91,69 @@ impl HashDatabase {
     pub fn store(&mut self, files: &[FileHashes]) -> Result<()> {
         let tx = self.connection.transaction()?;
         {
-            let mut upsert_file = tx.prepare(UPSERT_FILE_SQL)?;
-            let mut upsert_hashes = HashAlgorithm::ALL
-                .iter()
-                .map(|a| tx.prepare(&upsert_hash_sql(*a)))
-                .collect::<Result<Vec<_>>>()?;
-
+            let mut statement = tx.prepare(UPSERT_FILE_SQL)?;
             for file in files {
-                let full_path = file.path.to_string_lossy();
-                let file_name = file.path.file_name().unwrap_or_default().to_string_lossy();
-                let file_id: i64 =
-                    upsert_file.query_row((&full_path, &file_name), |row| row.get(0))?;
-
-                for (statement, hash) in upsert_hashes.iter_mut().zip(&file.hashes) {
-                    statement.execute((file_id, hash))?;
-                }
+                statement.execute((
+                    file.full_path.to_string_lossy(),
+                    file.md5.as_bytes(),
+                    file.sha1.as_bytes(),
+                    file.sha256.as_bytes(),
+                ))?;
             }
         }
         tx.commit()
     }
 }
 
-fn upsert_hash_sql(algorithm: HashAlgorithm) -> String {
-    let table = match algorithm {
-        HashAlgorithm::Md5 => "md5_hash_table",
-        HashAlgorithm::Sha1 => "sha1_hash_table",
-        HashAlgorithm::Sha256 => "sha256_hash_table",
-    };
-    format!(
-        "INSERT INTO {table} (file_id, hash) VALUES (?1, ?2)
-         ON CONFLICT DO UPDATE SET hash = excluded.hash"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn file(path: &str, hashes: [&str; 3]) -> FileHashes {
+    fn file(path: &str, value: u8) -> FileHashes {
+        let hash = |length| HashValue::new(vec![value; length].into());
         FileHashes {
-            path: PathBuf::from(path),
-            hashes: hashes.map(String::from).to_vec(),
+            full_path: PathBuf::from(path),
+            md5: hash(16),
+            sha1: hash(20),
+            sha256: hash(32),
         }
-    }
-
-    fn stored(db: &HashDatabase) -> Vec<(String, String, String, String, String)> {
-        db.connection
-            .prepare(
-                "SELECT full_path, file_name, m.hash, s1.hash, s2.hash FROM files f
-                 JOIN md5_hash_table m ON m.file_id = f.id
-                 JOIN sha1_hash_table s1 ON s1.file_id = f.id
-                 JOIN sha256_hash_table s2 ON s2.file_id = f.id
-                 ORDER BY full_path",
-            )
-            .unwrap()
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
-            .unwrap()
-            .collect::<Result<_>>()
-            .unwrap()
-    }
-
-    fn row(values: [&str; 5]) -> (String, String, String, String, String) {
-        values.map(String::from).into()
     }
 
     #[test]
     fn stored_hashes_are_replaced() {
-        let mut db = HashDatabase::new(Connection::open_in_memory().unwrap()).unwrap();
-        db.store(&[
-            file("dir/a", ["m1", "s1", "h1"]),
-            file("b", ["m2", "s2", "h2"]),
-        ])
-        .unwrap();
-        db.store(&[file("dir/a", ["m3", "s3", "h3"])]).unwrap();
+        let mut db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.store(&[file("dir/a", 1), file("b", 2)]).unwrap();
+        db.store(&[file("dir/a", 3)]).unwrap();
 
+        type Row = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+        let stored: Vec<Row> = db
+            .connection
+            .prepare("SELECT full_path, md5, sha1, sha256 FROM files ORDER BY full_path")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
         assert_eq!(
-            stored(&db),
+            stored,
             [
-                row(["b", "b", "m2", "s2", "h2"]),
-                row(["dir/a", "a", "m3", "s3", "h3"]),
+                ("b".to_owned(), vec![2; 16], vec![2; 20], vec![2; 32]),
+                ("dir/a".to_owned(), vec![3; 16], vec![3; 20], vec![3; 32]),
             ]
         );
     }
 
-    /// Databases created by older versions have an additional constraint.
     #[test]
-    fn older_schema_is_supported() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE md5_hash_table (
-                    id INTEGER PRIMARY KEY,
-                    file_id INTEGER NOT NULL UNIQUE,
-                    hash BLOB NOT NULL,
-                    UNIQUE(file_id, hash)
-                )",
-            )
-            .unwrap();
-        let mut db = HashDatabase::new(connection).unwrap();
-        for hashes in [["m1", "s1", "h1"], ["m1", "s1", "h1"], ["m2", "s2", "h2"]] {
-            db.store(&[file("a", hashes)]).unwrap();
-        }
+    fn only_current_version_is_accepted() {
+        let db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        assert!(HashDatabase::check_version(&db.connection).is_ok());
 
-        assert_eq!(stored(&db), [row(["a", "a", "m2", "s2", "h2"])]);
+        for version in [0, SCHEMA_VERSION + 1] {
+            db.connection
+                .pragma_update(None, "user_version", version)
+                .unwrap();
+            let error = HashDatabase::check_version(&db.connection).unwrap_err();
+            assert!(error.contains("--init-db"));
+        }
     }
 }

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use crate::args::Args;
+use crate::{args::Args, hashes::HashValue};
 
 mod build_database;
 mod calculate_file_hash;
@@ -47,6 +47,7 @@ pub fn determine_mode(args: Args) -> Box<dyn Mode> {
     }
 }
 
-fn print_hashes(hashes: &[String], name: &str) {
+fn print_hashes(hashes: &[HashValue], name: &str) {
+    let hashes: Vec<String> = hashes.iter().map(HashValue::to_string).collect();
     println!("{}  {}", hashes.join("  "), name);
 }

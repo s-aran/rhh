@@ -1,7 +1,13 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use super::{Mode, print_hashes};
-use crate::hashes::{HashAlgorithm, calc_file};
+use crate::{
+    hashes::{HashAlgorithm, HashValue, calc_file},
+    parallel::map_ordered,
+};
 
 pub struct CalculateFileHashMode {
     pub algorithms: Vec<HashAlgorithm>,
@@ -10,16 +16,16 @@ pub struct CalculateFileHashMode {
 
 impl Mode for CalculateFileHashMode {
     fn run(&self) -> ExitCode {
-        for file in &self.files {
-            if !file.exists() {
-                eprintln!("{} does not exist", file.display());
-                return ExitCode::FAILURE;
-            }
+        let algorithms = self.algorithms.clone();
+        let results = map_ordered(self.files.clone(), move |file| {
+            calculate(&file, &algorithms)
+        });
 
-            match calc_file(file, &self.algorithms) {
+        for (file, result) in self.files.iter().zip(results) {
+            match result {
                 Ok(hashes) => print_hashes(&hashes, &file.to_string_lossy()),
                 Err(e) => {
-                    eprintln!("{}: {}", file.display(), e);
+                    eprintln!("{}", e);
                     return ExitCode::FAILURE;
                 }
             }
@@ -27,4 +33,11 @@ impl Mode for CalculateFileHashMode {
 
         ExitCode::SUCCESS
     }
+}
+
+fn calculate(file: &Path, algorithms: &[HashAlgorithm]) -> Result<Vec<HashValue>, String> {
+    if !file.exists() {
+        return Err(format!("{} does not exist", file.display()));
+    }
+    calc_file(file, algorithms).map_err(|e| format!("{}: {}", file.display(), e))
 }

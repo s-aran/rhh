@@ -6,7 +6,10 @@ use std::{
 
 use rayon::prelude::*;
 
-use super::algorithm::{HashAlgorithm, Hasher};
+use super::{
+    algorithm::{HashAlgorithm, Hasher},
+    value::HashValue,
+};
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -15,7 +18,7 @@ const BUFFER_SIZE: usize = 1024 * 1024;
 const PARALLEL_THRESHOLD: usize = 128 * 1024;
 
 /// Calculate the hashes of the file. The result is in the same order as `algorithms`.
-pub fn calc_file(path: &Path, algorithms: &[HashAlgorithm]) -> io::Result<Vec<String>> {
+pub fn calc_file(path: &Path, algorithms: &[HashAlgorithm]) -> io::Result<Vec<HashValue>> {
     calc_reader(&mut File::open(path)?, algorithms)
 }
 
@@ -25,7 +28,7 @@ pub fn calc_file(path: &Path, algorithms: &[HashAlgorithm]) -> io::Result<Vec<St
 pub fn calc_reader(
     reader: &mut impl Read,
     algorithms: &[HashAlgorithm],
-) -> io::Result<Vec<String>> {
+) -> io::Result<Vec<HashValue>> {
     let mut hashers: Vec<Hasher> = algorithms.iter().map(|a| a.new_hasher()).collect();
     let mut buffer = vec![0u8; BUFFER_SIZE];
 
@@ -38,7 +41,7 @@ pub fn calc_reader(
         }
     }
 
-    Ok(hashers.into_iter().map(finalize_to_hex).collect())
+    Ok(hashers.into_iter().map(finalize).collect())
 }
 
 fn update_all(hashers: &mut [Hasher], chunk: &[u8]) {
@@ -49,12 +52,8 @@ fn update_all(hashers: &mut [Hasher], chunk: &[u8]) {
     }
 }
 
-fn finalize_to_hex(hasher: Hasher) -> String {
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{:02x}", byte))
-        .collect()
+fn finalize(hasher: Hasher) -> HashValue {
+    HashValue::new(hasher.finalize())
 }
 
 #[cfg(test)]
@@ -78,10 +77,15 @@ mod tests {
         }
     }
 
+    fn calc_hex(mut data: &[u8], algorithms: &[HashAlgorithm]) -> Vec<String> {
+        let hashes = calc_reader(&mut data, algorithms).unwrap();
+        hashes.iter().map(HashValue::to_string).collect()
+    }
+
     #[test]
     fn known_values() {
         assert_eq!(
-            calc_reader(&mut &b"abc"[..], &HashAlgorithm::ALL).unwrap(),
+            calc_hex(b"abc", &HashAlgorithm::ALL),
             [
                 "900150983cd24fb0d6963f7d28e17f72",
                 "a9993e364706816aba3e25717850c26c9cd0d89d",
@@ -93,7 +97,7 @@ mod tests {
     #[test]
     fn non_utf8_input_is_hashed_as_bytes() {
         assert_eq!(
-            calc_reader(&mut &b"\xff\xfe\x00\x80bin"[..], &[HashAlgorithm::Md5]).unwrap(),
+            calc_hex(b"\xff\xfe\x00\x80bin", &[HashAlgorithm::Md5]),
             ["8e41fbe30f0a678cd89f55df52c1913d"]
         );
     }
@@ -101,12 +105,12 @@ mod tests {
     #[test]
     fn result_does_not_depend_on_chunk_size() {
         let data: Vec<u8> = (0..BUFFER_SIZE * 2 + 17).map(|i| (i % 251) as u8).collect();
-        let expected: Vec<String> = HashAlgorithm::ALL
+        let expected: Vec<HashValue> = HashAlgorithm::ALL
             .iter()
             .map(|a| {
                 let mut hasher = a.new_hasher();
                 hasher.update(&data);
-                finalize_to_hex(hasher)
+                finalize(hasher)
             })
             .collect();
 
@@ -126,7 +130,7 @@ mod tests {
     #[test]
     fn hex_length_matches_the_hash() {
         for algorithm in HashAlgorithm::ALL {
-            let hashes = calc_reader(&mut io::empty(), &[algorithm]).unwrap();
+            let hashes = calc_hex(b"", &[algorithm]);
             assert_eq!(hashes[0].len(), algorithm.hex_length());
         }
     }

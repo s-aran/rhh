@@ -47,6 +47,7 @@ Calculating and Verifying Hash Value
 
 * The hash value of the found by recursively searching the current directory are stored in in the hash DB.
 * If the hash DB already exists, remove the DB file, and regenerate it.
+* Files are stored with their absolute paths. If the directory is moved, regenerate the hash DB.
 * The hash DB itself is not stored.
 
 ### Update Hash DB
@@ -57,6 +58,7 @@ Calculating and Verifying Hash Value
 
 * The hash value of the file found by recursively searching the current directory are stored in the hash DB.
 * If the hash DB does not exist, the command fails.
+* If the hash DB was created by an older version with a different format, the command fails. Recreate it with `--init-db`.
 * The hash DB itself is not stored.
 * Files that do not exist in the hash DB are stored in the hash DB.
 * Files that in the hash DB and on the filesystem are stored in the DB by recalculating the hash values.
@@ -69,6 +71,16 @@ Calculating and Verifying Hash Value
 ```
 
 * You can specify one or more files.
+
+### Specify the number of threads
+
+```sh
+./rhh -j N FILE1 FILE2 ...
+```
+
+* `-j N` (`--jobs N`) can be combined with any of the above usages. N must be between 1 and 1024.
+* If omitted, the number of logical CPUs is used.
+* On HDDs, reading many files at the same time may be slow. In that case, try `-j 1`.
 
 ### Others
 

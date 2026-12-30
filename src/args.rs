@@ -1,8 +1,11 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, value_parser};
 
 use crate::hashes::HashAlgorithm;
+
+/// Creating far more threads than CPUs only wastes time and memory.
+const MAX_JOBS: i64 = 1024;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about=None)]
@@ -49,6 +52,15 @@ pub struct Args {
 
     #[arg(short = 'd', long = "use-db", help = "use hash database")]
     pub use_db: bool,
+
+    #[arg(
+        short = 'j',
+        long = "jobs",
+        value_name = "N",
+        value_parser = value_parser!(u16).range(1..=MAX_JOBS),
+        help = "number of threads to use [default: number of logical CPUs]"
+    )]
+    pub jobs: Option<u16>,
 }
 
 impl Args {
@@ -94,5 +106,18 @@ mod tests {
         assert!(parse(&["--init-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db"]).is_ok());
+    }
+
+    #[test]
+    fn jobs_must_be_in_range() {
+        let jobs = |args: &[&str]| parse(args).map(|a| a.jobs);
+        assert_eq!(jobs(&["a.txt"]).unwrap(), None);
+        assert_eq!(jobs(&["-j", "4", "a.txt"]).unwrap(), Some(4));
+        assert_eq!(jobs(&["-j4"]).unwrap(), Some(4));
+        assert_eq!(jobs(&["--jobs", "1"]).unwrap(), Some(1));
+        assert_eq!(jobs(&["-j", "1024"]).unwrap(), Some(1024));
+        assert!(jobs(&["-j", "0"]).is_err());
+        assert!(jobs(&["-j", "1025"]).is_err());
+        assert!(jobs(&["-j", "a.txt"]).is_err());
     }
 }
