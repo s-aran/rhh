@@ -10,19 +10,6 @@ md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
 clap = { version = "4.5", features = ["derive"] }
-tokio = { version = "1.44", features = [
-  #   "rt",
-  #   "bytes",
-  #   "fs",
-  #   "macros",
-  #   "sync",
-  "rt-multi-thread",
-  #   "process",
-  #   "io-std",
-  #   "io-util",
-  #   "signal",
-  #   "time",
-] }
 glob = { version = "0.3" }
 rusqlite = { version = "0.34", features = ["bundled"] }
 rayon = "1.10"

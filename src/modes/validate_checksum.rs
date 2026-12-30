@@ -1,8 +1,7 @@
 use std::{path::PathBuf, process::ExitCode};
 
-use crate::ChecksumFileUtils;
-
-use super::utils::Mode;
+use super::Mode;
+use crate::checksum;
 
 pub struct ValidateChecksumMode {
     pub checksum_filepath: PathBuf,
@@ -11,11 +10,11 @@ pub struct ValidateChecksumMode {
 
 impl Mode for ValidateChecksumMode {
     fn run(&self) -> ExitCode {
-        let file_path = self.checksum_filepath.as_path();
-        match ChecksumFileUtils::check(file_path, self.ignore_missing) {
-            Ok(_) => ExitCode::SUCCESS,
+        match checksum::check(&self.checksum_filepath, self.ignore_missing) {
+            Ok(true) => ExitCode::SUCCESS,
+            Ok(false) => ExitCode::FAILURE,
             Err(e) => {
-                println!("{}", e);
+                eprintln!("{}", e);
                 ExitCode::FAILURE
             }
         }

@@ -1,149 +1,179 @@
-use crate::hashes::hash::calc_hashes;
-use crate::models::model::Model;
-use std::fs::File;
-use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Error, ErrorCode};
+use rusqlite::{Connection, Result};
 
-use crate::models::file_table::FileTable;
-use crate::models::md5_hash_table::Md5HashTable;
-use crate::models::sha1_hash_table::Sha1HashTable;
-use crate::models::sha256_hash_table::Sha256HashTable;
-use rayon::prelude::*;
+use crate::hashes::HashAlgorithm;
 
-pub static HASH_TABLE_FILENAME: &str = "hash_table.db";
+pub const HASH_TABLE_FILENAME: &str = "hash_table.db";
 
-pub fn is_sqlite_error_constraint_violation(e: &Error) -> bool {
-    match e.sqlite_error() {
-        Some(e) => e.code == ErrorCode::ConstraintViolation,
-        None => false,
-    }
-}
-
-pub fn get_id_by_file_id(
-    connection: &Connection,
-    table_name: impl Into<String> + std::fmt::Display,
-    file_id: i64,
-) -> i64 {
-    let sql = format!(
-        r#"
-            SELECT id FROM {} WHERE file_id=?
-        "#,
-        table_name
+const CREATE_TABLES_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS files (
+        id INTEGER PRIMARY KEY,
+        full_path TEXT NOT NULL UNIQUE,
+        file_name TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS md5_hash_table (
+        id INTEGER PRIMARY KEY,
+        file_id INTEGER NOT NULL UNIQUE,
+        hash BLOB NOT NULL,
+        FOREIGN KEY (file_id) REFERENCES files (id)
+    );
+    CREATE TABLE IF NOT EXISTS sha1_hash_table (
+        id INTEGER PRIMARY KEY,
+        file_id INTEGER NOT NULL UNIQUE,
+        hash BLOB NOT NULL,
+        FOREIGN KEY (file_id) REFERENCES files (id)
+    );
+    CREATE TABLE IF NOT EXISTS sha256_hash_table (
+        id INTEGER PRIMARY KEY,
+        file_id INTEGER NOT NULL UNIQUE,
+        hash BLOB NOT NULL,
+        FOREIGN KEY (file_id) REFERENCES files (id)
+    );
+";
 
-    let mut stmt = connection.prepare(&sql).unwrap();
-    let mut rows = stmt.query([file_id]).unwrap();
+const UPSERT_FILE_SQL: &str = "
+    INSERT INTO files (full_path, file_name) VALUES (?1, ?2)
+    ON CONFLICT DO UPDATE SET file_name = excluded.file_name
+    RETURNING id
+";
 
-    let row = rows.next().unwrap().unwrap();
-    let id = row.get(0).unwrap();
-
-    id
+/// The hashes of a file, in the order of `HashAlgorithm::ALL`.
+pub struct FileHashes {
+    pub path: PathBuf,
+    pub hashes: Vec<String>,
 }
 
-pub fn create_tables(conn: &mut Connection) {
-    let initialize_list = [r#"
-        PRAGMA foreign_keys=true
-    "#];
-
-    let tx = conn.transaction().unwrap();
-    for sql in initialize_list {
-        tx.execute(sql, []).unwrap();
-    }
-
-    FileTable::create(&tx);
-    Md5HashTable::create(&tx);
-    Sha1HashTable::create(&tx);
-    Sha256HashTable::create(&tx);
-
-    match tx.commit() {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("transaction commit failed. {:?}", e);
-            return;
-        }
-    }
+pub struct HashDatabase {
+    connection: Connection,
 }
 
-fn process(path: &PathBuf) -> io::Result<(String, String, String)> {
-    let mut file = File::open(path)?;
-
-    println!("{}", path.display());
-    let (md5, sha1, sha256) = calc_hashes(&mut file, true, true, true)?;
-
-    Ok((
-        md5.unwrap_or_default(),
-        sha1.unwrap_or_default(),
-        sha256.unwrap_or_default(),
-    ))
-}
-
-pub fn insert_tables(conn: &Connection, path: &PathBuf, md5: String, sha1: String, sha256: String) {
-    let f = FileTable {
-        id: None,
-        full_path: path.to_string_lossy().to_string(),
-        file_name: path.file_name().unwrap().to_string_lossy().to_string(),
-    };
-
-    let file_id = f.insert(conn);
-
-    Md5HashTable {
-        id: None,
-        file_id,
-        hash: md5,
+impl HashDatabase {
+    /// Open the database. It is created if it does not exist.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::new(Connection::open(path)?)
     }
-    .insert(conn);
 
-    Sha1HashTable {
-        id: None,
-        file_id,
-        hash: sha1,
+    fn new(mut connection: Connection) -> Result<Self> {
+        connection.pragma_update(None, "foreign_keys", true)?;
+
+        // without a transaction, every CREATE TABLE is synced to the disk separately
+        let tx = connection.transaction()?;
+        tx.execute_batch(CREATE_TABLES_SQL)?;
+        tx.commit()?;
+
+        Ok(Self { connection })
     }
-    .insert(conn);
 
-    Sha256HashTable {
-        id: None,
-        file_id,
-        hash: sha256,
-    }
-    .insert(conn);
-}
+    /// Store the hashes. The hashes of files that are already stored are replaced.
+    /// Nothing is stored if an error occurs.
+    pub fn store(&mut self, files: &[FileHashes]) -> Result<()> {
+        let tx = self.connection.transaction()?;
+        {
+            let mut upsert_file = tx.prepare(UPSERT_FILE_SQL)?;
+            let mut upsert_hashes = HashAlgorithm::ALL
+                .iter()
+                .map(|a| tx.prepare(&upsert_hash_sql(*a)))
+                .collect::<Result<Vec<_>>>()?;
 
-/// Store the hashes of the files. Files that cannot be read are reported and not stored.
-/// Returns false if any file could not be read or the hashes could not be stored.
-pub fn create_database(conn: &mut Connection, file_list: &Vec<PathBuf>) -> bool {
-    let hashes: Vec<(&PathBuf, String, String, String)> = file_list
-        .par_iter()
-        .filter_map(|f| match process(f) {
-            Ok((md5, sha1, sha256)) => Some((f, md5, sha1, sha256)),
-            Err(e) => {
-                eprintln!("{}: {}", f.display(), e);
-                None
+            for file in files {
+                let full_path = file.path.to_string_lossy();
+                let file_name = file.path.file_name().unwrap_or_default().to_string_lossy();
+                let file_id: i64 =
+                    upsert_file.query_row((&full_path, &file_name), |row| row.get(0))?;
+
+                for (statement, hash) in upsert_hashes.iter_mut().zip(&file.hashes) {
+                    statement.execute((file_id, hash))?;
+                }
             }
-        })
-        .collect();
-    let all_succeeded = hashes.len() == file_list.len();
-
-    create_tables(conn);
-
-    let tx = conn.transaction().unwrap();
-    hashes.iter().for_each(|e| {
-        let (f, md5, sha1, sha256) = e;
-        insert_tables(
-            &tx,
-            &f,
-            md5.to_string(),
-            sha1.to_string(),
-            sha256.to_string(),
-        );
-    });
-
-    match tx.commit() {
-        Ok(()) => all_succeeded,
-        Err(e) => {
-            eprintln!("transaction commit failed. {:?}", e);
-            false
         }
+        tx.commit()
+    }
+}
+
+fn upsert_hash_sql(algorithm: HashAlgorithm) -> String {
+    let table = match algorithm {
+        HashAlgorithm::Md5 => "md5_hash_table",
+        HashAlgorithm::Sha1 => "sha1_hash_table",
+        HashAlgorithm::Sha256 => "sha256_hash_table",
+    };
+    format!(
+        "INSERT INTO {table} (file_id, hash) VALUES (?1, ?2)
+         ON CONFLICT DO UPDATE SET hash = excluded.hash"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, hashes: [&str; 3]) -> FileHashes {
+        FileHashes {
+            path: PathBuf::from(path),
+            hashes: hashes.map(String::from).to_vec(),
+        }
+    }
+
+    fn stored(db: &HashDatabase) -> Vec<(String, String, String, String, String)> {
+        db.connection
+            .prepare(
+                "SELECT full_path, file_name, m.hash, s1.hash, s2.hash FROM files f
+                 JOIN md5_hash_table m ON m.file_id = f.id
+                 JOIN sha1_hash_table s1 ON s1.file_id = f.id
+                 JOIN sha256_hash_table s2 ON s2.file_id = f.id
+                 ORDER BY full_path",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap()
+    }
+
+    fn row(values: [&str; 5]) -> (String, String, String, String, String) {
+        values.map(String::from).into()
+    }
+
+    #[test]
+    fn stored_hashes_are_replaced() {
+        let mut db = HashDatabase::new(Connection::open_in_memory().unwrap()).unwrap();
+        db.store(&[
+            file("dir/a", ["m1", "s1", "h1"]),
+            file("b", ["m2", "s2", "h2"]),
+        ])
+        .unwrap();
+        db.store(&[file("dir/a", ["m3", "s3", "h3"])]).unwrap();
+
+        assert_eq!(
+            stored(&db),
+            [
+                row(["b", "b", "m2", "s2", "h2"]),
+                row(["dir/a", "a", "m3", "s3", "h3"]),
+            ]
+        );
+    }
+
+    /// Databases created by older versions have an additional constraint.
+    #[test]
+    fn older_schema_is_supported() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE md5_hash_table (
+                    id INTEGER PRIMARY KEY,
+                    file_id INTEGER NOT NULL UNIQUE,
+                    hash BLOB NOT NULL,
+                    UNIQUE(file_id, hash)
+                )",
+            )
+            .unwrap();
+        let mut db = HashDatabase::new(connection).unwrap();
+        for hashes in [["m1", "s1", "h1"], ["m1", "s1", "h1"], ["m2", "s2", "h2"]] {
+            db.store(&[file("a", hashes)]).unwrap();
+        }
+
+        assert_eq!(stored(&db), [row(["a", "a", "m2", "s2", "h2"])]);
     }
 }

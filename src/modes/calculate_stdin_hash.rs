@@ -1,39 +1,23 @@
-use std::io;
-use std::process::ExitCode;
+use std::{io, process::ExitCode};
 
-use super::utils::Mode;
-use crate::hashes::hash::calc_hashes;
-use crate::print_some;
+use super::{Mode, print_hashes};
+use crate::hashes::{HashAlgorithm, calc_reader};
 
 pub struct CalculateStdinHashMode {
-    pub md5: bool,
-    pub sha1: bool,
-    pub sha256: bool,
+    pub algorithms: Vec<HashAlgorithm>,
 }
 
 impl Mode for CalculateStdinHashMode {
     fn run(&self) -> ExitCode {
-        // calculate all hashes if nothing is specified
-        let all = !self.md5 && !self.sha1 && !self.sha256;
-        let mut lock = io::stdin().lock();
-        let (md5, sha1, sha256) = match calc_hashes(
-            &mut lock,
-            all || self.md5,
-            all || self.sha1,
-            all || self.sha256,
-        ) {
-            Ok(hashes) => hashes,
+        match calc_reader(&mut io::stdin().lock(), &self.algorithms) {
+            Ok(hashes) => {
+                print_hashes(&hashes, "-");
+                ExitCode::SUCCESS
+            }
             Err(e) => {
                 eprintln!("{}", e);
-                return 255.into();
+                255.into()
             }
-        };
-
-        print_some!(md5);
-        print_some!(sha1);
-        print_some!(sha256);
-        println!("-");
-
-        0.into()
+        }
     }
 }

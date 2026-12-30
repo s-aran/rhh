@@ -36,6 +36,7 @@ Calculating and Verifying Hash Value
 
 * Specify only one CHECKSUM.
 * If `OK` is displayed, the verification is successful. `FAILED` indicates a hash value mismatch.
+* The exit code is not 0 if any file is `FAILED` or cannot be verified.
 * If the --ignore or --ignore-missing option is specified, the missing files listed in CHECKSUM are ignored.
 
 ### Initialize Hash DB
@@ -46,6 +47,7 @@ Calculating and Verifying Hash Value
 
 * The hash value of the found by recursively searching the current directory are stored in in the hash DB.
 * If the hash DB already exists, remove the DB file, and regenerate it.
+* The hash DB itself is not stored.
 
 ### Update Hash DB
 
@@ -55,6 +57,7 @@ Calculating and Verifying Hash Value
 
 * The hash value of the file found by recursively searching the current directory are stored in the hash DB.
 * If the hash DB does not exist, the command fails.
+* The hash DB itself is not stored.
 * Files that do not exist in the hash DB are stored in the hash DB.
 * Files that in the hash DB and on the filesystem are stored in the DB by recalculating the hash values.
 * Files that exist in the hash DB but are not on the filesystem are ignored.

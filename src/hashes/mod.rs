@@ -1,4 +1,5 @@
-pub mod hash;
-pub mod md5;
-pub mod sha1;
-pub mod sha256;
+mod algorithm;
+mod calculator;
+
+pub use algorithm::HashAlgorithm;
+pub use calculator::{calc_file, calc_reader};
