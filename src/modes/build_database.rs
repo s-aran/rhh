@@ -1,12 +1,12 @@
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use super::Mode;
 use crate::{
-    db::{FileHashes, HASH_TABLE_FILENAME, HashDatabase},
+    db::{FileRecord, FileType, HASH_TABLE_FILENAME, HashDatabase},
     files::list_files,
     hashes::{HashAlgorithm, calc_file},
     parallel::map_ordered,
@@ -48,19 +48,19 @@ impl BuildDatabaseMode {
         // the hash of the database itself becomes outdated as soon as it is stored
         files.retain(|f| f != db_path);
         let file_count = files.len();
-        let hashes = calc_files(root, files);
+        let records = create_records(root, files);
 
-        db.store(&hashes).map_err(|e| e.to_string())?;
-        Ok(hashes.len() == file_count)
+        db.store(&records).map_err(|e| e.to_string())?;
+        Ok(records.len() == file_count)
     }
 }
 
-/// Calculate the hashes of the files, whose paths are relative to `root`.
+/// Create the records of the files, whose paths are relative to `root`.
 /// Files that cannot be read are reported and excluded from the result.
-fn calc_files(root: PathBuf, files: Vec<PathBuf>) -> Vec<FileHashes> {
+fn create_records(root: PathBuf, files: Vec<PathBuf>) -> Vec<FileRecord> {
     map_ordered(files, move |path| {
         println!("{}", path.display());
-        calc_file_hashes(&root, &path)
+        create_record(&root, &path)
             .inspect_err(|e| eprintln!("{}: {}", path.display(), e))
             .ok()
     })
@@ -68,20 +68,31 @@ fn calc_files(root: PathBuf, files: Vec<PathBuf>) -> Vec<FileHashes> {
     .collect()
 }
 
-fn calc_file_hashes(root: &Path, path: &Path) -> io::Result<FileHashes> {
+fn create_record(root: &Path, path: &Path) -> io::Result<FileRecord> {
     const ALGORITHMS: [HashAlgorithm; 3] = [
         HashAlgorithm::Md5,
         HashAlgorithm::Sha1,
         HashAlgorithm::Sha256,
     ];
+    // The attributes are those of the link itself if the path is a link, but the hashes are those
+    // of its target. They are read before the contents so that a change during the calculation can
+    // be detected as a newer modification time.
+    let metadata = fs::symlink_metadata(path)?;
     let [md5, sha1, sha256] = calc_file(path, &ALGORITHMS)?
         .try_into()
         .expect("the number of hashes is the same as that of algorithms");
 
-    Ok(FileHashes {
+    Ok(FileRecord {
         full_path: root.join(path),
         md5,
         sha1,
         sha256,
+        file_type: if metadata.is_symlink() {
+            FileType::Link
+        } else {
+            FileType::File
+        },
+        created_at: metadata.created().ok(),
+        modified_at: metadata.modified().ok(),
     })
 }

@@ -5,12 +5,14 @@ use crate::{args::Args, hashes::HashValue};
 mod build_database;
 mod calculate_file_hash;
 mod calculate_stdin_hash;
+mod show_duplicates;
 mod use_database;
 mod validate_checksum;
 
 use build_database::BuildDatabaseMode;
 use calculate_file_hash::CalculateFileHashMode;
 use calculate_stdin_hash::CalculateStdinHashMode;
+use show_duplicates::ShowDuplicatesMode;
 use use_database::UseDatabaseMode;
 use validate_checksum::ValidateChecksumMode;
 
@@ -22,6 +24,14 @@ pub fn determine_mode(args: Args) -> Box<dyn Mode> {
     if args.initialize_database || args.update_database {
         return Box::new(BuildDatabaseMode {
             initialize: args.initialize_database,
+        });
+    }
+
+    if args.duplicates {
+        return Box::new(ShowDuplicatesMode {
+            sort_key: args.sort_key,
+            skip_first: args.skip_first,
+            skip_last: args.skip_last,
         });
     }
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, value_parser};
 
-use crate::hashes::HashAlgorithm;
+use crate::{db::SortKey, hashes::HashAlgorithm};
 
 /// Creating far more threads than CPUs only wastes time and memory.
 const MAX_JOBS: i64 = 1024;
@@ -52,6 +52,43 @@ pub struct Args {
 
     #[arg(short = 'd', long = "use-db", help = "use hash database")]
     pub use_db: bool,
+
+    #[arg(
+        long = "duplicates",
+        conflicts_with_all = [
+            "files",
+            "checksum_filepath",
+            "initialize_database",
+            "update_database",
+            "use_db",
+        ],
+        help = "show paths of duplicate files in hash database"
+    )]
+    pub duplicates: bool,
+
+    #[arg(
+        long = "sort",
+        value_name = "KEY",
+        value_enum,
+        default_value_t = SortKey::Name,
+        requires = "duplicates",
+        help = "order of files in each duplicate group"
+    )]
+    pub sort_key: SortKey,
+
+    #[arg(
+        long = "skip-first",
+        requires = "duplicates",
+        help = "do not show the first file of each duplicate group"
+    )]
+    pub skip_first: bool,
+
+    #[arg(
+        long = "skip-last",
+        requires = "duplicates",
+        help = "do not show the last file of each duplicate group"
+    )]
+    pub skip_last: bool,
 
     #[arg(
         short = 'j',
@@ -106,6 +143,22 @@ mod tests {
         assert!(parse(&["--init-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db"]).is_ok());
+    }
+
+    #[test]
+    fn duplicates_options() {
+        let args = parse(&["--duplicates"]).unwrap();
+        assert_eq!(args.sort_key, SortKey::Name);
+        let args = parse(&["--duplicates", "--sort", "time", "--skip-first"]).unwrap();
+        assert_eq!(args.sort_key, SortKey::Time);
+        assert!(args.skip_first && !args.skip_last);
+
+        for option in ["--skip-first", "--skip-last", "--sort=time"] {
+            assert!(parse(&[option]).is_err());
+        }
+        for option in ["a.txt", "--check=a", "--init-db", "--update-db", "--use-db"] {
+            assert!(parse(&["--duplicates", option]).is_err());
+        }
     }
 
     #[test]

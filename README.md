@@ -47,6 +47,7 @@ Calculating and Verifying Hash Value
 
 * The hash value of the found by recursively searching the current directory are stored in in the hash DB.
 * If the hash DB already exists, remove the DB file, and regenerate it.
+* The creation time, the modification time and the type (`file` or `link`) of each file are also stored. For a symbolic link, they are those of the link itself, while the hash values are those of its target.
 * Files are stored with their absolute paths. If the directory is moved, regenerate the hash DB.
 * The hash DB itself is not stored.
 
@@ -71,6 +72,21 @@ Calculating and Verifying Hash Value
 ```
 
 * You can specify one or more files.
+
+### Show duplicate files
+
+```sh
+./rhh --duplicates [--sort name|time] [--skip-first] [--skip-last]
+```
+
+* The paths of the files with the same contents (SHA256) in the hash DB are displayed. Groups are separated by a blank line.
+* `--sort` specifies the order in each group.
+  * `name` (default): order of the absolute paths
+  * `time`: order of the time recorded in the hash DB, oldest first. Files with the same time are in order of `name`.
+* `--skip-first` hides the first file of each group, and `--skip-last` hides the last one. If either is specified, blank lines are not displayed.
+* The recorded time is kept by `--update-db` unless the contents of the file are changed. `--init-db` resets it, and files stored by the same execution have the same time.
+* Files that no longer exist are not displayed. If multiple paths refer to the same file through symbolic links, only the first one is displayed.
+* The hash values are not recalculated. Run `--update-db` beforehand if files may have been changed.
 
 ### Specify the number of threads
 
