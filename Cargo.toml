@@ -9,8 +9,8 @@ edition = "2024"
 md-5 = "0.11"
 sha1 = "0.11"
 sha2 = "0.11"
+crc32fast = "1.5"
 clap = { version = "4.5", features = ["derive"] }
-glob = { version = "0.3" }
 dunce = "1.0"
 rusqlite = { version = "0.34", features = ["bundled"] }
 rayon = "1.10"

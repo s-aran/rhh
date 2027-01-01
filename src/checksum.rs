@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use crate::{
     hashes::{HashAlgorithm, calc_file},
     parallel::map_ordered,
+    retry,
 };
 
 const DELIMITER: &str = "  ";
@@ -61,7 +62,7 @@ fn parse(content: &str) -> Result<Vec<ChecksumEntry>, String> {
 
 fn verify(entry: &ChecksumEntry) -> Result<Verification, String> {
     let path = Path::new(&entry.filename);
-    if !path.exists() {
+    if !retry::exists(path).map_err(|e| format!("{}: {}", entry.filename, e))? {
         return Ok(Verification::Missing);
     }
 

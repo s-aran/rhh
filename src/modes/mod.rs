@@ -24,6 +24,8 @@ pub fn determine_mode(args: Args) -> Box<dyn Mode> {
     if args.initialize_database || args.update_database {
         return Box::new(BuildDatabaseMode {
             initialize: args.initialize_database,
+            fast: args.fast,
+            skip_unmodified: args.skip_unmodified,
         });
     }
 

@@ -7,6 +7,7 @@ use super::{Mode, print_hashes};
 use crate::{
     hashes::{HashAlgorithm, HashValue, calc_file},
     parallel::map_ordered,
+    retry,
 };
 
 pub struct CalculateFileHashMode {
@@ -36,7 +37,7 @@ impl Mode for CalculateFileHashMode {
 }
 
 fn calculate(file: &Path, algorithms: &[HashAlgorithm]) -> Result<Vec<HashValue>, String> {
-    if !file.exists() {
+    if !retry::exists(file).map_err(|e| format!("{}: {}", file.display(), e))? {
         return Err(format!("{} does not exist", file.display()));
     }
     calc_file(file, algorithms).map_err(|e| format!("{}: {}", file.display(), e))

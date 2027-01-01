@@ -1,22 +1,30 @@
 use std::{
+    collections::HashMap,
     fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use clap::ValueEnum;
-use rusqlite::{Connection, OpenFlags, Result};
+use rusqlite::{Connection, OpenFlags, Result, Row};
 
 use crate::hashes::HashValue;
 
-pub const HASH_TABLE_FILENAME: &str = "hash_table.db";
+mod migration;
 
-/// Increment this when the table structure is changed.
-/// Databases without a version (0) were created before the version was introduced.
-const SCHEMA_VERSION: i64 = 3;
+use migration::SCHEMA_VERSION;
 
+pub const HASH_TABLE_FILENAME: &str = "rhh_hash_table.db";
+
+/// The current table structure. A migration is also necessary to change this.
+///
 /// The times are in milliseconds since the Unix epoch.
 /// `created_at` and `modified_at` are those of the file, and `recorded_at` is that of the record.
+/// `file_type` is NULL if the file did not exist when the record was converted from an older version.
+/// `size` is the number of the hashed bytes. It is NULL if the record was converted from an older
+/// version and the size at the time of the calculation is unknown. `crc32` is also NULL if the
+/// record was converted and is not updated yet.
 const CREATE_TABLE_SQL: &str = "
     CREATE TABLE files (
         id INTEGER PRIMARY KEY,
@@ -24,18 +32,21 @@ const CREATE_TABLE_SQL: &str = "
         md5 BLOB NOT NULL,
         sha1 BLOB NOT NULL,
         sha256 BLOB NOT NULL,
-        file_type TEXT NOT NULL CHECK (file_type IN ('file', 'link')),
+        file_type TEXT CHECK (file_type IN ('file', 'link')),
         created_at INTEGER,
         modified_at INTEGER,
-        recorded_at INTEGER NOT NULL
+        recorded_at INTEGER NOT NULL,
+        size INTEGER,
+        crc32 INTEGER
     )
 ";
 
 /// `recorded_at` is kept unless the contents of the file are changed.
 const UPSERT_FILE_SQL: &str = "
     INSERT INTO files
-        (full_path, md5, sha1, sha256, file_type, created_at, modified_at, recorded_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        (full_path, md5, sha1, sha256, file_type, created_at, modified_at, recorded_at, size,
+         crc32)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
     ON CONFLICT (full_path) DO UPDATE SET
         md5 = excluded.md5,
         sha1 = excluded.sha1,
@@ -46,7 +57,9 @@ const UPSERT_FILE_SQL: &str = "
         recorded_at = CASE
             WHEN sha256 = excluded.sha256 THEN recorded_at
             ELSE excluded.recorded_at
-        END
+        END,
+        size = excluded.size,
+        crc32 = excluded.crc32
 ";
 
 /// The order of the files that have the same contents.
@@ -74,16 +87,79 @@ impl FileType {
     }
 }
 
-pub struct FileRecord {
-    /// Absolute path, so that the file can be identified even if the database is moved.
-    pub full_path: PathBuf,
-    pub md5: HashValue,
-    pub sha1: HashValue,
-    pub sha256: HashValue,
+/// A file is regarded as unmodified if this is not changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileState {
+    size: u64,
+    /// in milliseconds since the Unix epoch
+    modified_at: i64,
+}
+
+pub struct FileAttributes {
     pub file_type: FileType,
     /// `None` if the file system does not support it.
     pub created_at: Option<SystemTime>,
     pub modified_at: Option<SystemTime>,
+    /// If the path is a link, this is not the size of the target.
+    pub size: u64,
+}
+
+impl FileAttributes {
+    /// Read the attributes of the file. If the path is a link, they are those of the link itself.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() {
+            return Err(ErrorKind::IsADirectory.into());
+        }
+        Ok(Self {
+            file_type: if metadata.is_symlink() {
+                FileType::Link
+            } else {
+                FileType::File
+            },
+            created_at: metadata.created().ok(),
+            modified_at: metadata.modified().ok(),
+            size: metadata.len(),
+        })
+    }
+
+    /// `None` if it is impossible to know whether the contents are modified. This is always the case
+    /// with links because the attributes are not those of the target.
+    pub fn state(&self) -> Option<FileState> {
+        if self.file_type == FileType::Link {
+            return None;
+        }
+        Some(FileState {
+            size: self.size,
+            modified_at: to_unix_millis(self.modified_at?),
+        })
+    }
+
+    /// The values of the columns `file_type`, `created_at` and `modified_at`.
+    fn to_columns(&self) -> (&'static str, Option<i64>, Option<i64>) {
+        (
+            self.file_type.as_str(),
+            self.created_at.map(to_unix_millis),
+            self.modified_at.map(to_unix_millis),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileHashes {
+    pub md5: HashValue,
+    pub sha1: HashValue,
+    pub sha256: HashValue,
+    /// Size of the hashed contents in bytes. If the path is a link, it is that of the target.
+    pub size: u64,
+    pub crc32: u32,
+}
+
+pub struct FileRecord {
+    /// Absolute path, so that the file can be identified even if the database is moved.
+    pub full_path: PathBuf,
+    pub hashes: FileHashes,
+    pub attributes: FileAttributes,
 }
 
 fn to_unix_millis(time: SystemTime) -> i64 {
@@ -108,14 +184,31 @@ impl HashDatabase {
             .map_err(|e| e.to_string())
     }
 
-    /// Open the existing database.
+    /// Open the existing database. It is converted if it was created by an older version.
     pub fn open(path: &Path) -> Result<Self, String> {
         if !path.exists() {
             return Err("the database does not exist. Create it with --init-db".to_owned());
         }
-        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(|e| e.to_string())?;
-        Self::check_version(&connection)?;
+        let directory = path
+            .parent()
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = dunce::canonicalize(directory).map_err(|e| e.to_string())?;
+        if let Some(version) = migration::migrate(&mut connection, &directory)? {
+            eprintln!(
+                "{}: converted from version {} to {}",
+                path.display(),
+                version,
+                SCHEMA_VERSION
+            );
+            // The space used by the old tables is not released automatically. The database is usable
+            // even if this fails, e.g. because another process is reading it.
+            if let Err(e) = connection.execute_batch("VACUUM") {
+                eprintln!("{}: cannot shrink the database: {}", path.display(), e);
+            }
+        }
         Ok(Self { connection })
     }
 
@@ -127,23 +220,10 @@ impl HashDatabase {
         Ok(Self { connection })
     }
 
-    fn check_version(connection: &Connection) -> Result<(), String> {
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        if version != SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported database format (version {version}, expected {SCHEMA_VERSION}). \
-                 Recreate it with --init-db"
-            ));
-        }
-        Ok(())
-    }
-
     /// Store the hashes. The hashes of files that are already stored are replaced.
     /// Nothing is stored if an error occurs.
-    pub fn store(&mut self, files: &[FileRecord]) -> Result<()> {
-        self.store_at(files, to_unix_millis(SystemTime::now()))
+    pub fn store(&mut self, files: &[FileRecord], recorded_at: SystemTime) -> Result<()> {
+        self.store_at(files, to_unix_millis(recorded_at))
     }
 
     fn store_at(&mut self, files: &[FileRecord], recorded_at: i64) -> Result<()> {
@@ -151,19 +231,63 @@ impl HashDatabase {
         {
             let mut statement = tx.prepare(UPSERT_FILE_SQL)?;
             for file in files {
+                let (file_type, created_at, modified_at) = file.attributes.to_columns();
                 statement.execute((
                     file.full_path.to_string_lossy(),
-                    file.md5.as_bytes(),
-                    file.sha1.as_bytes(),
-                    file.sha256.as_bytes(),
-                    file.file_type.as_str(),
-                    file.created_at.map(to_unix_millis),
-                    file.modified_at.map(to_unix_millis),
+                    file.hashes.md5.as_bytes(),
+                    file.hashes.sha1.as_bytes(),
+                    file.hashes.sha256.as_bytes(),
+                    file_type,
+                    created_at,
+                    modified_at,
                     recorded_at,
+                    file.hashes.size as i64,
+                    file.hashes.crc32,
                 ))?;
             }
         }
         tx.commit()
+    }
+
+    /// Load the states of all files except links. The key is the absolute path.
+    pub fn load_states(&self) -> Result<HashMap<String, FileState>> {
+        let mut statement = self.connection.prepare(
+            "SELECT full_path, size, modified_at FROM files
+             WHERE file_type = 'file' AND size IS NOT NULL AND modified_at IS NOT NULL",
+        )?;
+        statement
+            .query_map([], |row| {
+                let state = FileState {
+                    size: row.get::<_, i64>(1)? as u64,
+                    modified_at: row.get(2)?,
+                };
+                Ok((row.get(0)?, state))
+            })?
+            .collect()
+    }
+
+    /// Load the distinct hashes of the files whose size and CRC32 are known.
+    pub fn load_hashes(&self) -> Result<Vec<FileHashes>> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT md5, sha1, sha256, size, crc32 FROM files
+             WHERE size IS NOT NULL AND crc32 IS NOT NULL",
+        )?;
+        let hash = |row: &Row, index| -> Result<HashValue> {
+            Ok(HashValue::new(
+                row.get::<_, Vec<u8>>(index)?.into_boxed_slice(),
+            ))
+        };
+        statement
+            .query_map([], |row| {
+                Ok(FileHashes {
+                    md5: hash(row, 0)?,
+                    sha1: hash(row, 1)?,
+                    sha256: hash(row, 2)?,
+                    size: row.get::<_, i64>(3)? as u64,
+                    crc32: row.get(4)?,
+                })
+            })?
+            .collect()
     }
 
     /// Find the files that have the same contents. Each group has two or more paths sorted by
@@ -205,23 +329,30 @@ mod tests {
         let hash = |length| HashValue::new(vec![value; length].into());
         FileRecord {
             full_path: PathBuf::from(path),
-            md5: hash(16),
-            sha1: hash(20),
-            sha256: hash(32),
-            file_type: FileType::File,
-            created_at: None,
-            modified_at: None,
+            hashes: FileHashes {
+                md5: hash(16),
+                sha1: hash(20),
+                sha256: hash(32),
+                size: value.into(),
+                crc32: u32::MAX - u32::from(value),
+            },
+            attributes: FileAttributes {
+                file_type: FileType::File,
+                created_at: None,
+                modified_at: None,
+                size: value.into(),
+            },
         }
     }
 
     #[test]
     fn stored_hashes_are_replaced() {
         let mut db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
-        db.store(&[file("dir/a", 1), file("b", 2)]).unwrap();
-        db.store(&[file("dir/a", 3)]).unwrap();
+        db.store_at(&[file("dir/a", 1), file("b", 2)], 0).unwrap();
+        db.store_at(&[file("dir/a", 3)], 0).unwrap();
 
-        type Row = (String, Vec<u8>, Vec<u8>, Vec<u8>);
-        let stored: Vec<Row> = db
+        type StoredRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+        let stored: Vec<StoredRow> = db
             .connection
             .prepare("SELECT full_path, md5, sha1, sha256 FROM files ORDER BY full_path")
             .unwrap()
@@ -241,25 +372,71 @@ mod tests {
     #[test]
     fn file_attributes_are_updated_without_changing_the_recorded_time() {
         let mut db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
-        let find = |db: &HashDatabase| -> (String, Option<i64>, Option<i64>, i64) {
-            let sql = "SELECT file_type, created_at, modified_at, recorded_at FROM files";
+        let find = |db: &HashDatabase| -> (String, Option<i64>, Option<i64>, i64, i64) {
+            let sql = "SELECT file_type, created_at, modified_at, recorded_at, size FROM files";
             db.connection
                 .query_row(sql, [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })
                 .unwrap()
         };
         db.store_at(&[file("a", 1)], 100).unwrap();
-        assert_eq!(find(&db), ("file".to_owned(), None, None, 100));
+        assert_eq!(find(&db), ("file".to_owned(), None, None, 100, 1));
 
         let changed = FileRecord {
-            file_type: FileType::Link,
-            created_at: Some(UNIX_EPOCH - Duration::from_millis(5)),
-            modified_at: Some(UNIX_EPOCH + Duration::from_millis(7)),
+            attributes: FileAttributes {
+                file_type: FileType::Link,
+                created_at: Some(UNIX_EPOCH - Duration::from_millis(5)),
+                modified_at: Some(UNIX_EPOCH + Duration::from_millis(7)),
+                size: 1,
+            },
             ..file("a", 1)
         };
         db.store_at(&[changed], 200).unwrap();
-        assert_eq!(find(&db), ("link".to_owned(), Some(-5), Some(7), 100));
+        assert_eq!(find(&db), ("link".to_owned(), Some(-5), Some(7), 100, 1));
+    }
+
+    #[test]
+    fn hashes_are_loaded_if_crc32_is_known() {
+        let mut db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
+        db.store_at(&[file("a", 1), file("b", 2)], 0).unwrap();
+        db.connection
+            .execute("UPDATE files SET crc32 = NULL WHERE full_path = 'b'", [])
+            .unwrap();
+        let expected = vec![file("a", 1).hashes];
+        assert_eq!(db.load_hashes().unwrap(), expected);
+    }
+
+    #[test]
+    fn stored_state_is_the_same_unless_the_file_is_modified() {
+        let record = |attributes| FileRecord {
+            attributes,
+            ..file("a", 1)
+        };
+        let attributes = |file_type, modified_at| FileAttributes {
+            file_type,
+            created_at: None,
+            modified_at: Some(UNIX_EPOCH + Duration::from_micros(modified_at)),
+            size: 1,
+        };
+        let mut db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
+
+        db.store_at(&[record(attributes(FileType::File, 1500))], 0)
+            .unwrap();
+        let states = db.load_states().unwrap();
+        assert_eq!(
+            states.get("a").cloned(),
+            attributes(FileType::File, 1500).state()
+        );
+        assert_ne!(
+            states.get("a").cloned(),
+            attributes(FileType::File, 2500).state()
+        );
+
+        let link = attributes(FileType::Link, 1500);
+        assert_eq!(link.state(), None);
+        db.store_at(&[record(link)], 0).unwrap();
+        assert!(db.load_states().unwrap().is_empty());
     }
 
     #[test]
@@ -283,19 +460,5 @@ mod tests {
         // the time is updated only if the contents are changed
         db.store_at(&[file("c", 1), file("d", 1)], 300).unwrap();
         assert_eq!(find(&db, SortKey::Time), ["cabd", "ef"]);
-    }
-
-    #[test]
-    fn only_current_version_is_accepted() {
-        let db = HashDatabase::initialize(Connection::open_in_memory().unwrap()).unwrap();
-        assert!(HashDatabase::check_version(&db.connection).is_ok());
-
-        for version in [0, SCHEMA_VERSION + 1] {
-            db.connection
-                .pragma_update(None, "user_version", version)
-                .unwrap();
-            let error = HashDatabase::check_version(&db.connection).unwrap_err();
-            assert!(error.contains("--init-db"));
-        }
     }
 }

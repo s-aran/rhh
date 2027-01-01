@@ -10,6 +10,7 @@ use super::{
     algorithm::{HashAlgorithm, Hasher},
     value::HashValue,
 };
+use crate::retry::retry;
 
 const BUFFER_SIZE: usize = 1024 * 1024;
 
@@ -19,7 +20,7 @@ const PARALLEL_THRESHOLD: usize = 128 * 1024;
 
 /// Calculate the hashes of the file. The result is in the same order as `algorithms`.
 pub fn calc_file(path: &Path, algorithms: &[HashAlgorithm]) -> io::Result<Vec<HashValue>> {
-    calc_reader(&mut File::open(path)?, algorithms)
+    retry(path, || calc_reader(&mut File::open(path)?, algorithms))
 }
 
 /// Calculate the hashes while reading the input only once, in fixed-size chunks, so that

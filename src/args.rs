@@ -50,6 +50,23 @@ pub struct Args {
     )]
     pub update_database: bool,
 
+    #[arg(
+        long = "fast",
+        requires = "update_database",
+        // `requires` is ignored if an option that conflicts with the required one is specified
+        conflicts_with_all = ["initialize_database", "use_db", "duplicates"],
+        help = "regard files whose size and CRC32 are the same as those of any file in database as identical"
+    )]
+    pub fast: bool,
+
+    #[arg(
+        long = "skip-unmodified",
+        requires = "update_database",
+        conflicts_with_all = ["initialize_database", "use_db", "duplicates"],
+        help = "skip files whose size and modification time are the same as those in database"
+    )]
+    pub skip_unmodified: bool,
+
     #[arg(short = 'd', long = "use-db", help = "use hash database")]
     pub use_db: bool,
 
@@ -143,6 +160,20 @@ mod tests {
         assert!(parse(&["--init-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db", "--use-db"]).is_err());
         assert!(parse(&["--update-db"]).is_ok());
+    }
+
+    #[test]
+    fn options_for_updating_database() {
+        assert!(parse(&["--update-db", "--fast"]).unwrap().fast);
+        assert!(!parse(&["--update-db"]).unwrap().fast);
+        assert!(parse(&["--fast"]).is_err());
+        assert!(parse(&["--skip-unmodified"]).is_err());
+        let args = parse(&["--update-db", "--fast", "--skip-unmodified"]).unwrap();
+        assert!(args.fast && args.skip_unmodified);
+        for option in ["--init-db", "--use-db", "--duplicates"] {
+            assert!(parse(&[option, "--fast"]).is_err());
+            assert!(parse(&[option, "--skip-unmodified"]).is_err());
+        }
     }
 
     #[test]

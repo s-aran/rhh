@@ -9,6 +9,7 @@ mod files;
 mod hashes;
 mod modes;
 mod parallel;
+mod retry;
 
 fn main() -> ExitCode {
     let args = args::Args::parse();
